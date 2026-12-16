@@ -1,0 +1,26 @@
+name: CI (Docker)
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build da imagem (roda go vet + go test dentro do container)
+        run: docker build -t go-api-m1000 .
+      - name: Smoke test do container
+        run: |
+          docker run -d --name api -p 18080:8080 go-api-m1000
+          for i in $(seq 1 30); do
+            if curl -fs http://localhost:18080/saude; then exit 0; fi
+            sleep 2
+          done
+          docker logs api
+          exit 1
+      - name: Parar container
+        if: always()
+        run: docker rm -f api || true
