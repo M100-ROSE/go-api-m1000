@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,8 +13,9 @@ import (
 )
 
 var (
-	ErrNaoEncontrado = errors.New("item não encontrado")
-	ErrInvalido      = errors.New("dados inválidos")
+	ErrNaoEncontrado       = errors.New("item não encontrado")
+	ErrInvalido            = errors.New("dados inválidos")
+	ErrEstoqueInsuficiente = errors.New("estoque insuficiente para a saída solicitada")
 )
 
 type Item struct {
@@ -32,29 +34,74 @@ type ItemEntrada struct {
 	Estoque         int    `json:"estoque"`
 }
 
+// Tipos de movimentação aceitos pela API.
+const (
+	TipoEntrada = "entrada"
+	TipoSaida   = "saida"
+)
+
+// Movimentacao é um registro imutável de entrada ou saída de estoque.
+type Movimentacao struct {
+	ID         int64  `json:"id"`
+	ItemID     int64  `json:"itemId"`
+	Tipo       string `json:"tipo"`
+	Quantidade int    `json:"quantidade"`
+	Motivo     string `json:"motivo"`
+	CriadoEm   string `json:"criadoEm"`
+}
+
+// MovimentacaoEntrada é o corpo aceito em POST /itens/{id}/movimentacoes.
+type MovimentacaoEntrada struct {
+	Tipo       string `json:"tipo"`
+	Quantidade int    `json:"quantidade"`
+	Motivo     string `json:"motivo"`
+}
+
+// estadoDados é o formato atual do arquivo de persistência.
+// O formato antigo (array JSON de itens) continua sendo aceito na leitura.
+type estadoDados struct {
+	Itens         []Item         `json:"itens"`
+	Movimentacoes []Movimentacao `json:"movimentacoes"`
+}
+
 type Loja struct {
-	mu     sync.Mutex
-	caminho string
-	itens  []Item
+	mu            sync.Mutex
+	caminho       string
+	itens         []Item
+	movimentacoes []Movimentacao
 }
 
 func NovaLoja(caminho string) (*Loja, error) {
-	loja := &Loja{caminho: caminho, itens: []Item{}}
+	loja := &Loja{caminho: caminho, itens: []Item{}, movimentacoes: []Movimentacao{}}
 	if caminho != "" {
 		if _, erro := os.Stat(caminho); erro == nil {
 			conteudo, erro := os.ReadFile(caminho)
 			if erro != nil {
 				return nil, erro
 			}
-			if len(conteudo) > 0 {
-				if erro := json.Unmarshal(conteudo, &loja.itens); erro != nil {
-					return nil, erro
+			if len(strings.TrimSpace(string(conteudo))) > 0 {
+				// Compatibilidade: o formato antigo gravava um array de itens;
+				// o formato atual grava o objeto estadoDados.
+				if strings.HasPrefix(strings.TrimSpace(string(conteudo)), "[") {
+					if erro := json.Unmarshal(conteudo, &loja.itens); erro != nil {
+						return nil, erro
+					}
+				} else {
+					var estado estadoDados
+					if erro := json.Unmarshal(conteudo, &estado); erro != nil {
+						return nil, erro
+					}
+					loja.itens = estado.Itens
+					loja.movimentacoes = estado.Movimentacoes
 				}
 			}
 		}
 	}
 	if loja.itens == nil {
 		loja.itens = []Item{}
+	}
+	if loja.movimentacoes == nil {
+		loja.movimentacoes = []Movimentacao{}
 	}
 	return loja, nil
 }
@@ -66,7 +113,8 @@ func (l *Loja) salvarLocked() error {
 	if erro := os.MkdirAll(filepath.Dir(l.caminho), 0o755); erro != nil {
 		return erro
 	}
-	conteudo, erro := json.MarshalIndent(l.itens, "", "  ")
+	estado := estadoDados{Itens: l.itens, Movimentacoes: l.movimentacoes}
+	conteudo, erro := json.MarshalIndent(estado, "", "  ")
 	if erro != nil {
 		return erro
 	}
@@ -189,6 +237,126 @@ func (l *Loja) Remover(id int64) bool {
 	return false
 }
 
+// tipoNormalizado aceita "entrada"/"saida" ignorando espaços e maiúsculas.
+func tipoNormalizado(tipo string) string {
+	return strings.ToLower(strings.TrimSpace(tipo))
+}
+
+func validarMovimentacao(e MovimentacaoEntrada) error {
+	tipo := tipoNormalizado(e.Tipo)
+	if tipo != TipoEntrada && tipo != TipoSaida {
+		return errors.New("tipo deve ser 'entrada' ou 'saida'")
+	}
+	if e.Quantidade <= 0 {
+		return errors.New("quantidade deve ser maior que zero")
+	}
+	return nil
+}
+
+// RegistrarMovimentacao aplica uma entrada ou saída ao estoque do item e
+// grava o registro da movimentação na mesma operação (sob o mutex da loja).
+// Na saída, se a quantidade passar do estoque, nada é alterado e o erro é
+// ErrEstoqueInsuficiente. Se a persistência falhar, estoque e histórico são
+// revertidos em memória.
+func (l *Loja) RegistrarMovimentacao(itemID int64, entrada MovimentacaoEntrada) (Movimentacao, error) {
+	if erro := validarMovimentacao(entrada); erro != nil {
+		return Movimentacao{}, erro
+	}
+	tipo := tipoNormalizado(entrada.Tipo)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	indice := -1
+	for i, item := range l.itens {
+		if item.ID == itemID {
+			indice = i
+			break
+		}
+	}
+	if indice < 0 {
+		return Movimentacao{}, ErrNaoEncontrado
+	}
+	if tipo == TipoSaida && entrada.Quantidade > l.itens[indice].Estoque {
+		return Movimentacao{}, ErrEstoqueInsuficiente
+	}
+	var maior int64
+	for _, mov := range l.movimentacoes {
+		if mov.ID > maior {
+			maior = mov.ID
+		}
+	}
+	movimentacao := Movimentacao{
+		ID:         maior + 1,
+		ItemID:     itemID,
+		Tipo:       tipo,
+		Quantidade: entrada.Quantidade,
+		Motivo:     strings.TrimSpace(entrada.Motivo),
+		CriadoEm:   time.Now().UTC().Format(time.RFC3339),
+	}
+	estoqueAnterior := l.itens[indice].Estoque
+	if tipo == TipoEntrada {
+		l.itens[indice].Estoque += entrada.Quantidade
+	} else {
+		l.itens[indice].Estoque -= entrada.Quantidade
+	}
+	l.movimentacoes = append(l.movimentacoes, movimentacao)
+	if erro := l.salvarLocked(); erro != nil {
+		l.itens[indice].Estoque = estoqueAnterior
+		l.movimentacoes = l.movimentacoes[:len(l.movimentacoes)-1]
+		return Movimentacao{}, erro
+	}
+	return movimentacao, nil
+}
+
+// ListarMovimentacoes devolve o histórico de um item, do mais recente para o
+// mais antigo. Retorna ErrNaoEncontrado se o item não existir.
+func (l *Loja) ListarMovimentacoes(itemID int64) ([]Movimentacao, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	encontrado := false
+	for _, item := range l.itens {
+		if item.ID == itemID {
+			encontrado = true
+			break
+		}
+	}
+	if !encontrado {
+		return nil, ErrNaoEncontrado
+	}
+	resultado := []Movimentacao{}
+	for _, mov := range l.movimentacoes {
+		if mov.ItemID == itemID {
+			resultado = append(resultado, mov)
+		}
+	}
+	sort.Slice(resultado, func(i, j int) bool { return resultado[i].ID > resultado[j].ID })
+	return resultado, nil
+}
+
+// ListarMovimentacoesGlobais devolve movimentações de todos os itens,
+// do mais recente para o mais antigo. tipo vazio lista todos os tipos e
+// itemID zero lista todos os itens; um itemID inexistente apenas filtra
+// (lista vazia), sem erro.
+func (l *Loja) ListarMovimentacoesGlobais(tipo string, itemID int64) ([]Movimentacao, error) {
+	tipo = tipoNormalizado(tipo)
+	if tipo != "" && tipo != TipoEntrada && tipo != TipoSaida {
+		return nil, errors.New("tipo deve ser 'entrada' ou 'saida'")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	resultado := []Movimentacao{}
+	for _, mov := range l.movimentacoes {
+		if tipo != "" && mov.Tipo != tipo {
+			continue
+		}
+		if itemID != 0 && mov.ItemID != itemID {
+			continue
+		}
+		resultado = append(resultado, mov)
+	}
+	sort.Slice(resultado, func(i, j int) bool { return resultado[i].ID > resultado[j].ID })
+	return resultado, nil
+}
+
 type ResumoCategoria struct {
 	Categoria   string `json:"categoria"`
 	Itens       int    `json:"itens"`
@@ -196,9 +364,12 @@ type ResumoCategoria struct {
 }
 
 type Resumo struct {
-	TotalItens            int               `json:"totalItens"`
-	ValorEstoqueCentavos  int64             `json:"valorEstoqueCentavos"`
-	PorCategoria          []ResumoCategoria `json:"porCategoria"`
+	TotalItens           int               `json:"totalItens"`
+	ValorEstoqueCentavos int64             `json:"valorEstoqueCentavos"`
+	PorCategoria         []ResumoCategoria `json:"porCategoria"`
+	// Totais (em unidades) de entradas e saídas no mês corrente (UTC).
+	EntradasMesCorrente int `json:"entradasMesCorrente"`
+	SaidasMesCorrente   int `json:"saidasMesCorrente"`
 }
 
 func (l *Loja) Resumir() Resumo {
@@ -227,9 +398,76 @@ func (l *Loja) Resumir() Resumo {
 		}
 		return categorias[i].Categoria < categorias[j].Categoria
 	})
+	mesAtual := mesCorrente()
+	var entradas, saidas int
+	for _, mov := range l.movimentacoes {
+		if !strings.HasPrefix(mov.CriadoEm, mesAtual+"-") {
+			continue
+		}
+		if mov.Tipo == TipoEntrada {
+			entradas += mov.Quantidade
+		} else if mov.Tipo == TipoSaida {
+			saidas += mov.Quantidade
+		}
+	}
 	return Resumo{
 		TotalItens:           len(l.itens),
 		ValorEstoqueCentavos: totalValor,
 		PorCategoria:         categorias,
+		EntradasMesCorrente:  entradas,
+		SaidasMesCorrente:    saidas,
 	}
+}
+
+// ResumoMovimentacoes agrega as movimentações de um mês (UTC).
+// Entradas e Saidas são somas das quantidades movimentadas em unidades.
+type ResumoMovimentacoes struct {
+	Mes                string `json:"mes"`
+	Entradas           int    `json:"entradas"`
+	Saidas             int    `json:"saidas"`
+	Liquido            int    `json:"liquido"`
+	TotalMovimentacoes int    `json:"totalMovimentacoes"`
+}
+
+func mesCorrente() string {
+	return time.Now().UTC().Format("2006-01")
+}
+
+func validarMes(mes string) error {
+	if len(mes) != 7 {
+		return fmt.Errorf("%w: mês deve estar no formato AAAA-MM", ErrInvalido)
+	}
+	instante, erro := time.Parse("2006-01", mes)
+	if erro != nil || instante.Format("2006-01") != mes {
+		return fmt.Errorf("%w: mês deve estar no formato AAAA-MM", ErrInvalido)
+	}
+	return nil
+}
+
+// ResumirMovimentacoes soma entradas e saídas do mês indicado no formato
+// AAAA-MM (UTC). Mês vazio equivale ao mês corrente.
+func (l *Loja) ResumirMovimentacoes(mes string) (ResumoMovimentacoes, error) {
+	mes = strings.TrimSpace(mes)
+	if mes == "" {
+		mes = mesCorrente()
+	}
+	if erro := validarMes(mes); erro != nil {
+		return ResumoMovimentacoes{}, erro
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	resumo := ResumoMovimentacoes{Mes: mes}
+	for _, mov := range l.movimentacoes {
+		if !strings.HasPrefix(mov.CriadoEm, mes+"-") {
+			continue
+		}
+		resumo.TotalMovimentacoes++
+		if mov.Tipo == TipoEntrada {
+			resumo.Entradas += mov.Quantidade
+		} else if mov.Tipo == TipoSaida {
+			resumo.Saidas += mov.Quantidade
+		}
+	}
+	resumo.Liquido = resumo.Entradas - resumo.Saidas
+	return resumo, nil
 }
